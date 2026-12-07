@@ -25,3 +25,23 @@ __pycache__/
 .pytest_cache/
 .coverage
 htmlcov/
+
+# Datos de corridas y entregables (pesados)
+evaluation_results/
+entrega_realista_*/
+entrega_realista_*.zip
+offline_eval/invalid_runs/
+offline_eval/logs/
+offline_eval/scratchpad_respaldo/*
+!offline_eval/scratchpad_respaldo/scripts/
+offline_eval/scratchpad_respaldo/scripts/__pycache__/
+offline_eval/doc_tools/*/
+offline_eval/doc_tools/*.docx
+offline_eval/doc_tools/*.pdf
+
+# Archivos de bloqueo de LibreOffice
+.~lock.*#
+
+# Caché generada por Simulink
+slprj/
+*.slxc

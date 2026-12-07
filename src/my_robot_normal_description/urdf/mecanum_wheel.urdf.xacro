@@ -1,6 +1,9 @@
 <?xml version="1.0"?>
 <robot xmlns:xacro="http://ros.org/wiki/xacro" xmlns:gz="http://gazebosim.org/schema">
 
+  <xacro:arg name="wheel_friction" default="1.2"/>
+  <xacro:arg name="wheel_friction_lat" default="0.15"/>
+
   <xacro:macro name="mecanum_wheel" params="side radius width pos_x pos_y pos_z mass mesh_file:='' joint_name:='' link_name:=''">
     
     <xacro:property name="_link_name" value="${link_name if link_name != '' else side + '_wheel_link'}"/>
@@ -38,8 +41,8 @@
         <surface>
           <friction>
             <ode>
-              <mu>1.2</mu>
-              <mu2>0.15</mu2>
+              <mu>$(arg wheel_friction)</mu>
+              <mu2>$(arg wheel_friction_lat)</mu2>
               <xacro:if value="${side == 'front_left' or side == 'left_front'}">
                 <fdir1 gz:expressed_in="base_footprint">1 -1 0</fdir1>
               </xacro:if>
@@ -82,7 +85,7 @@
       <parent link="base_link"/>
       <child link="${_link_name}"/>
       <origin xyz="${pos_x} ${pos_y} ${pos_z}" rpy="0 0 0"/>
-      <limit effort="10000" velocity="30"/>
+      <limit effort="20" velocity="30"/>
       <dynamics damping="0.1" friction="0.1"/>
       <gazebo>
         <provideFeedback>true</provideFeedback>
