@@ -3,6 +3,12 @@
 
     <!-- Wheel surface friction is configured inside mecanum_wheel.urdf.xacro using fdir1 -->
 
+    <xacro:arg name="motor_tau" default="0.08"/>
+    <xacro:property name="motor_tau" value="$(arg motor_tau)"/>
+    <xacro:property name="motor_j_eq" value="0.171"/>
+    <xacro:arg name="motor_ki_div" default="2.0"/>
+    <xacro:property name="motor_ki_div" value="$(arg motor_ki_div)"/>
+
     <xacro:macro name="joint_ctrl" params="joint_name topic">
         <gazebo>
             <plugin
@@ -10,6 +16,14 @@
                 name="gz::sim::systems::JointController">
                 <joint_name>${joint_name}</joint_name>
                 <topic>${topic}</topic>
+                <use_force_commands>true</use_force_commands>
+                <p_gain>${motor_j_eq / motor_tau}</p_gain>
+                <i_gain>${motor_j_eq / (motor_ki_div * motor_tau * motor_tau)}</i_gain>
+                <d_gain>0.0</d_gain>
+                <i_max>5.0</i_max>
+                <i_min>-5.0</i_min>
+                <cmd_max>20.0</cmd_max>
+                <cmd_min>-20.0</cmd_min>
             </plugin>
         </gazebo>
     </xacro:macro>
@@ -25,6 +39,7 @@
             name="gz::sim::systems::JointStatePublisher">
             <robot_namespace>my_robot</robot_namespace>
             <model_name>my_robot</model_name>
+            <update_rate>50</update_rate>
             <joint_name>base_left_back_wheel_joint</joint_name>
             <joint_name>base_right_back_wheel_joint</joint_name>
             <joint_name>base_left_front_wheel_joint</joint_name>

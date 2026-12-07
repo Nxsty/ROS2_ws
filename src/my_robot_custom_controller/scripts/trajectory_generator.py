@@ -58,7 +58,7 @@ class ContinuousTrajectoryGenerator(Node):
         super().__init__('trajectory_generator')
 
         # Parameters
-        self.declare_parameter('mode', 'spline')                 # 'spline', 'spline_stations', 'stations', or 'continuous'
+        self.declare_parameter('mode', 'spline')                 # 'spline', 'figure8', 'slalom', 'spline_stations', 'stations', 'continuous', 'square', 'circle'
         self.declare_parameter('heading_mode', 'face_travel')    # 'face_travel', 'fixed', or 'face_stations'
         self.declare_parameter('max_velocity', 1.0)              # m/s
         self.declare_parameter('max_acceleration', 0.8)          # m/s^2
@@ -67,6 +67,9 @@ class ContinuousTrajectoryGenerator(Node):
         self.declare_parameter('max_angular_accel', 1.5)         # rad/s^2
         self.declare_parameter('dwell_time', 2.0)                # seconds pause at each station
         self.declare_parameter('fillet_radius', 2.2)             # meters for corner rounding
+        self.declare_parameter('side_length', 4.5)               # meters for holonomic square
+        self.declare_parameter('circle_radius', 3.5)             # meters for holonomic circle
+        self.declare_parameter('circle_laps', 1)                 # laps for holonomic circle
         self.declare_parameter('dt', 0.05)                       # sampling period (20 Hz)
         self.declare_parameter('auto_start', True)               # automatically start warehouse mission
 
@@ -79,6 +82,9 @@ class ContinuousTrajectoryGenerator(Node):
         self.max_alpha = float(self.get_parameter('max_angular_accel').value)
         self.dwell_time = float(self.get_parameter('dwell_time').value)
         self.fillet_radius = float(self.get_parameter('fillet_radius').value)
+        self.side_length = float(self.get_parameter('side_length').value)
+        self.circle_radius = float(self.get_parameter('circle_radius').value)
+        self.circle_laps = int(self.get_parameter('circle_laps').value)
         self.dt = float(self.get_parameter('dt').value)
         self.auto_start = bool(self.get_parameter('auto_start').value)
 
@@ -172,12 +178,20 @@ class ContinuousTrajectoryGenerator(Node):
         self.get_logger().info(f'🚀 Generating Full Warehouse Reference Trajectory [mode: {self.mode}]...')
         if self.mode == 'spline':
             traj_points = self.generate_continuous_spline_mission(stop_at_stations=False)
+        elif self.mode in ['figure8', 'lemniscate', '8']:
+            traj_points = self.generate_figure8_mission()
+        elif self.mode in ['slalom', 'serpentine', 'zigzag']:
+            traj_points = self.generate_slalom_mission()
         elif self.mode == 'spline_stations':
             traj_points = self.generate_continuous_spline_mission(stop_at_stations=True)
         elif self.mode == 'stations':
             traj_points = self.generate_stations_mission()
         elif self.mode == 'continuous':
             traj_points = self.generate_continuous_mission()
+        elif self.mode in ['square', 'holonomic_square']:
+            traj_points = self.generate_holonomic_square_mission(side_length=self.side_length)
+        elif self.mode in ['circle', 'holonomic_circle']:
+            traj_points = self.generate_holonomic_circle_mission(radius=self.circle_radius, laps=self.circle_laps)
         else:
             self.get_logger().warn(f'Unknown mode "{self.mode}", defaulting to "spline"')
             traj_points = self.generate_continuous_spline_mission(stop_at_stations=False)
@@ -434,73 +448,58 @@ class ContinuousTrajectoryGenerator(Node):
             
         return points
 
-    def generate_continuous_spline_mission(self, stop_at_stations=False):
+    def generate_spline_trajectory_from_waypoints(
+        self,
+        wps,
+        apply_filleting=False,
+        stop_at_stations=False,
+        station_coords=None,
+        station_shelf_yaws=None
+    ):
         """
-        Generate smooth C^2 parametric cubic spline trajectory through warehouse stations.
+        Generate smooth C^2 parametric cubic spline trajectory from arbitrary waypoints.
         
         Features:
-          - Aisle guide waypoints ensuring robot stays in safe corridors (|X| <= 10.2, |Y| <= 6.2).
-          - Corner filleting for rounded turns without sharp corners.
+          - Optional corner filleting for sharp transitions.
           - Arc-length parameterization s with high-density spline interpolation.
           - Curvature-bounded speed profiling: v_lat(s) = sqrt(a_lat_max / max(|kappa|, 1e-4)).
           - Two-pass (forward-backward) acceleration sweep respecting tangential accel a_max.
-          - Support for continuous loop (non-stop) or station dwell pauses (stop_at_stations).
-          - Supports heading modes: 'face_travel' (tangential), 'fixed' (0 yaw strafe),
-            and 'face_stations' (facing shelves).
+          - Uniform time parameterization at self.dt (20 Hz).
+          - Heading modes: 'face_travel' (tangential), 'fixed' (0 yaw strafe), 'face_stations'.
         """
-        wps = np.array([
-            [0.0, 0.0],
-            [5.0, 3.0],
-            [10.0, 6.0],       # Blue Station (shelf at y=8)
-            [10.0, 0.0],
-            [10.0, -6.0],      # Yellow Station (shelf at y=-8)
-            [0.0, -6.0],
-            [-10.0, -6.0],     # Green Station (shelf at y=-8)
-            [-10.0, 0.0],
-            [-10.0, 6.0],      # Red Station (shelf at y=8)
-            [-5.0, 3.0],
-            [0.0, 0.0]         # Return Home
-        ])
+        if station_coords is None:
+            station_coords = []
+        if station_shelf_yaws is None:
+            station_shelf_yaws = []
 
-        station_coords = [
-            (10.0, 6.0),   # Blue
-            (10.0, -6.0),  # Yellow
-            (-10.0, -6.0), # Green
-            (-10.0, 6.0)   # Red
-        ]
-
-        station_shelf_yaws = [
-            math.pi / 2,   # Blue shelf is at +Y
-            -math.pi / 2,  # Yellow shelf is at -Y
-            -math.pi / 2,  # Green shelf is at -Y
-            math.pi / 2    # Red shelf is at +Y
-        ]
-
-        # 1. Corner filleting for rounded turns
-        filleted = [wps[0]]
-        for i in range(1, len(wps) - 1):
-            p_prev = np.array(wps[i-1])
-            p_curr = np.array(wps[i])
-            p_next = np.array(wps[i+1])
-            v1 = p_prev - p_curr
-            v2 = p_next - p_curr
-            d1 = float(np.linalg.norm(v1))
-            d2 = float(np.linalg.norm(v2))
-            cos_ang = float(np.dot(v1, v2) / (d1 * d2))
-            if abs(cos_ang) > 0.99:
-                filleted.append(p_curr)
-                continue
-            u1 = v1 / d1
-            u2 = v2 / d2
-            r = min(self.fillet_radius, d1 * 0.35, d2 * 0.35)
-            p_in = p_curr + u1 * r
-            p_out = p_curr + u2 * r
-            p_corner = p_curr + (u1 + u2) * (r * 0.20)
-            filleted.append(p_in)
-            filleted.append(p_corner)
-            filleted.append(p_out)
-        filleted.append(wps[-1])
-        pts = np.array(filleted)
+        # 1. Corner filleting (if enabled)
+        if apply_filleting and len(wps) > 2:
+            filleted = [wps[0]]
+            for i in range(1, len(wps) - 1):
+                p_prev = np.array(wps[i-1])
+                p_curr = np.array(wps[i])
+                p_next = np.array(wps[i+1])
+                v1 = p_prev - p_curr
+                v2 = p_next - p_curr
+                d1 = float(np.linalg.norm(v1))
+                d2 = float(np.linalg.norm(v2))
+                cos_ang = float(np.dot(v1, v2) / (d1 * d2))
+                if abs(cos_ang) > 0.99:
+                    filleted.append(p_curr)
+                    continue
+                u1 = v1 / d1
+                u2 = v2 / d2
+                r = min(self.fillet_radius, d1 * 0.35, d2 * 0.35)
+                p_in = p_curr + u1 * r
+                p_out = p_curr + u2 * r
+                p_corner = p_curr + (u1 + u2) * (r * 0.20)
+                filleted.append(p_in)
+                filleted.append(p_corner)
+                filleted.append(p_out)
+            filleted.append(wps[-1])
+            pts = np.array(filleted)
+        else:
+            pts = np.array(wps)
 
         # 2. Chord-length parameterization
         dists = np.hypot(np.diff(pts[:, 0]), np.diff(pts[:, 1]))
@@ -533,7 +532,7 @@ class ContinuousTrajectoryGenerator(Node):
         v_cap[-1] = 0.0
 
         station_indices = []
-        if stop_at_stations:
+        if stop_at_stations and len(station_coords) > 0:
             for st_coord in station_coords:
                 st_dists = np.hypot(xy_eval[:, 0] - st_coord[0], xy_eval[:, 1] - st_coord[1])
                 st_idx = int(np.argmin(st_dists))
@@ -553,7 +552,7 @@ class ContinuousTrajectoryGenerator(Node):
             v_prof[i] = min(v_fwd[i], math.sqrt(v_prof[i+1]**2 + 2.0 * self.max_a * ds_step[i]))
 
         min_v = 0.08
-        if stop_at_stations:
+        if stop_at_stations and len(station_indices) > 0:
             for i in range(len(v_prof)):
                 near_station = any(abs(i - s_idx) < 15 for s_idx in station_indices)
                 if not near_station and i > 0 and i < len(v_prof) - 1:
@@ -609,7 +608,7 @@ class ContinuousTrajectoryGenerator(Node):
                 vy_body = float(dy_dt[k])
                 theta_val = 0.0
                 wz_val = 0.0
-            elif self.heading_mode == 'face_stations':
+            elif self.heading_mode == 'face_stations' and len(station_coords) > 0:
                 closest_st_dist = 1e9
                 target_shelf_yaw = th
                 for s_idx, st_c in enumerate(station_coords):
@@ -645,7 +644,7 @@ class ContinuousTrajectoryGenerator(Node):
                 'alpha': float(alpha_pts[k])
             })
 
-        if stop_at_stations and self.dwell_time > 0.0:
+        if stop_at_stations and len(station_coords) > 0 and self.dwell_time > 0.0:
             dwell_steps = int(round(self.dwell_time / self.dt))
             expanded_points = []
             current_time_offset = 0.0
@@ -683,6 +682,100 @@ class ContinuousTrajectoryGenerator(Node):
             points = expanded_points
 
         return points
+
+    def generate_continuous_spline_mission(self, stop_at_stations=False):
+        """
+        Generate smooth C^2 parametric cubic spline trajectory through warehouse stations.
+        """
+        wps = np.array([
+            [0.0, 0.0],
+            [5.0, 3.0],
+            [10.0, 6.0],       # Blue Station
+            [10.0, 0.0],
+            [10.0, -6.0],      # Yellow Station
+            [0.0, -6.0],
+            [-10.0, -6.0],     # Green Station
+            [-10.0, 0.0],
+            [-10.0, 6.0],      # Red Station
+            [-5.0, 3.0],
+            [0.0, 0.0]         # Return Home
+        ])
+
+        station_coords = [
+            (10.0, 6.0),
+            (10.0, -6.0),
+            (-10.0, -6.0),
+            (-10.0, 6.0)
+        ]
+
+        station_shelf_yaws = [
+            math.pi / 2,
+            -math.pi / 2,
+            -math.pi / 2,
+            math.pi / 2
+        ]
+
+        return self.generate_spline_trajectory_from_waypoints(
+            wps=wps,
+            apply_filleting=True,
+            stop_at_stations=stop_at_stations,
+            station_coords=station_coords,
+            station_shelf_yaws=station_shelf_yaws
+        )
+
+    def generate_figure8_mission(self):
+        """
+        Generate smooth C^2 Figure-8 / Lemniscata trajectory.
+        Loops symmetrically through right and left warehouse quadrants, crossing (0,0) at the center.
+        Ideal for testing bidirectional continuous yaw rotation, centripetal accel, and loop closure.
+        """
+        self.get_logger().info('Generating Smooth Figure-8 (Lemniscate) Continuous Trajectory...')
+        wps = np.array([
+            [0.0, 0.0],
+            [3.0, 1.2],
+            [6.0, 3.8],
+            [8.5, 2.2],
+            [8.5, -2.2],
+            [6.0, -3.8],
+            [3.0, -1.2],
+            [0.0, 0.0],
+            [-3.0, 1.2],
+            [-6.0, 3.8],
+            [-8.5, 2.2],
+            [-8.5, -2.2],
+            [-6.0, -3.8],
+            [-3.0, -1.2],
+            [0.0, 0.0]
+        ])
+        return self.generate_spline_trajectory_from_waypoints(wps=wps, apply_filleting=False)
+
+    def generate_slalom_mission(self):
+        """
+        Generate smooth C^2 Slalom / High-Dynamic Serpentine trajectory.
+        Features rapid lateral oscillations (S-curves) along warehouse aisles.
+        Ideal for stressing Mecanum wheel lateral traction and VIO optical flow slip rejection.
+        """
+        self.get_logger().info('Generating Smooth Slalom / Serpentine Continuous Trajectory...')
+        wps = np.array([
+            [0.0, 0.0],
+            [2.5, 2.5],
+            [5.0, 5.0],
+            [7.5, 2.5],
+            [9.0, -1.0],
+            [7.5, -4.5],
+            [5.0, -2.5],
+            [2.5, -5.0],
+            [0.0, -2.5],
+            [-2.5, -5.0],
+            [-5.0, -2.5],
+            [-7.5, -4.5],
+            [-9.0, -1.0],
+            [-7.5, 2.5],
+            [-5.0, 5.0],
+            [-2.5, 2.5],
+            [0.0, 0.0]
+        ])
+        return self.generate_spline_trajectory_from_waypoints(wps=wps, apply_filleting=False)
 
     def plan_point_to_point(self, x0, y0, yaw0, x1, y1, yaw1):
         """
@@ -794,6 +887,153 @@ class ContinuousTrajectoryGenerator(Node):
                 'ay': float(ay_unif[k]),
                 'alpha': float(alpha_unif[k])
             })
+
+        return points
+
+    def generate_holonomic_square_mission(self, side_length=4.5):
+        """
+        Generate a strictly holonomic square trajectory.
+        
+        The robot translates along a 4-leg square without ANY yaw rotation (theta = 0.0, wz = 0.0).
+        Leg 1: (0, 0)   -> (L, 0)   (Pure Forward surge +X)
+        Leg 2: (L, 0)   -> (L, L)   (Pure Lateral strafe +Y)
+        Leg 3: (L, L)   -> (0, L)   (Pure Backward surge -X)
+        Leg 4: (0, L)   -> (0, 0)   (Pure Lateral strafe -Y)
+        
+        At each corner, the robot decelerates smoothly to 0 m/s with S-curve profiling
+        and dwells for `self.dwell_time` seconds before executing the orthogonal leg.
+        """
+        self.get_logger().info(f'Generating Holonomic Square Trajectory (Side: {side_length}m, fixed heading: 0.0°)...')
+        points = []
+        current_time = 0.0
+
+        legs = [
+            (0.0, 0.0, side_length, 0.0, 1.0, 0.0),                  # Leg 1: +X
+            (side_length, 0.0, side_length, side_length, 0.0, 1.0),   # Leg 2: +Y
+            (side_length, side_length, 0.0, side_length, -1.0, 0.0),  # Leg 3: -X
+            (0.0, side_length, 0.0, 0.0, 0.0, -1.0)                  # Leg 4: -Y
+        ]
+
+        s_arr, v_arr, a_arr, t_arr = self.generate_s_curve_profile(
+            side_length, self.max_v, self.max_a, self.dt
+        )
+
+        for leg_idx, (x0, y0, x1, y1, ux, uy) in enumerate(legs):
+            leg_start_time = current_time
+            for k in range(len(t_arr)):
+                sk = float(s_arr[k])
+                vk = float(v_arr[k])
+                ak = float(a_arr[k])
+
+                px = x0 + sk * ux
+                py = y0 + sk * uy
+
+                vx_body = vk * ux
+                vy_body = vk * uy
+
+                points.append({
+                    't': leg_start_time + float(t_arr[k]),
+                    'x': float(px),
+                    'y': float(py),
+                    'theta': 0.0,
+                    'vx': float(vx_body),
+                    'vy': float(vy_body),
+                    'wz': 0.0,
+                    'ax': float(ak * ux),
+                    'ay': float(ak * uy),
+                    'alpha': 0.0
+                })
+
+            current_time = leg_start_time + float(t_arr[-1])
+
+            if self.dwell_time > 0.0:
+                dwell_steps = int(round(self.dwell_time / self.dt))
+                for _ in range(dwell_steps):
+                    current_time += self.dt
+                    points.append({
+                        't': current_time,
+                        'x': float(x1),
+                        'y': float(y1),
+                        'theta': 0.0,
+                        'vx': 0.0,
+                        'vy': 0.0,
+                        'wz': 0.0,
+                        'ax': 0.0,
+                        'ay': 0.0,
+                        'alpha': 0.0
+                    })
+
+        return points
+
+    def generate_holonomic_circle_mission(self, radius=3.5, laps=1):
+        """
+        Generate a strictly holonomic circular trajectory.
+        
+        The robot orbits in a circle of radius R centered at (0.0, R)
+        starting at (0.0, 0.0) while maintaining a CONSTANT heading theta = 0.0 rad.
+        
+        As a result:
+          - vx(t) = v(t) * cos(psi(t))
+          - vy(t) = v(t) * sin(psi(t))
+          - wz(t) = 0.0 rad/s
+        This continuously cycles through forward surge, lateral strafe, backward surge,
+        and lateral strafe without turning, causing severe lateral Mecanum roller slip
+        that highlights the superior tracking of VIO optical flow.
+        """
+        self.get_logger().info(f'Generating Holonomic Circle Trajectory (Radius: {radius}m, Laps: {laps}, fixed heading: 0.0°)...')
+        total_dist = 2.0 * math.pi * radius * laps
+
+        s_arr, v_arr, a_arr, t_arr = self.generate_s_curve_profile(
+            total_dist, self.max_v, self.max_a, self.dt
+        )
+
+        points = []
+        for k in range(len(t_arr)):
+            sk = float(s_arr[k])
+            vk = float(v_arr[k])
+            ak = float(a_arr[k])
+            tk = float(t_arr[k])
+
+            psi = sk / radius
+            px = radius * math.sin(psi)
+            py = radius * (1.0 - math.cos(psi))
+
+            vx_body = vk * math.cos(psi)
+            vy_body = vk * math.sin(psi)
+
+            ax = ak * math.cos(psi) - (vk**2 / radius) * math.sin(psi)
+            ay = ak * math.sin(psi) + (vk**2 / radius) * math.cos(psi)
+
+            points.append({
+                't': tk,
+                'x': float(px),
+                'y': float(py),
+                'theta': 0.0,
+                'vx': float(vx_body),
+                'vy': float(vy_body),
+                'wz': 0.0,
+                'ax': float(ax),
+                'ay': float(ay),
+                'alpha': 0.0
+            })
+
+        if self.dwell_time > 0.0 and len(points) > 0:
+            dwell_steps = int(round(self.dwell_time / self.dt))
+            last_t = points[-1]['t']
+            for _ in range(dwell_steps):
+                last_t += self.dt
+                points.append({
+                    't': last_t,
+                    'x': 0.0,
+                    'y': 0.0,
+                    'theta': 0.0,
+                    'vx': 0.0,
+                    'vy': 0.0,
+                    'wz': 0.0,
+                    'ax': 0.0,
+                    'ay': 0.0,
+                    'alpha': 0.0
+                })
 
         return points
 

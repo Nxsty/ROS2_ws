@@ -16,7 +16,7 @@ def generate_launch_description():
     trajectory_mode_arg = DeclareLaunchArgument(
         'mode',
         default_value='spline',
-        description='Trajectory mission mode: "spline" (continuous C^2 loop with cornering speed limit), "spline_stations" (spline with shelf dwell pauses), "stations", or "continuous"'
+        description='Trajectory mission mode: "spline" (warehouse loop), "figure8" (lemniscata C^2 loop), "slalom" (high-dynamic S-curves), "spline_stations", "stations", "square", or "circle"'
     )
     trajectory_mode = LaunchConfiguration('mode')
 
@@ -26,6 +26,20 @@ def generate_launch_description():
         description='Heading mode: "face_travel", "fixed" (0 yaw strafe), or "face_stations"'
     )
     heading_mode = LaunchConfiguration('heading_mode')
+
+    side_length_arg = DeclareLaunchArgument(
+        'side_length',
+        default_value='4.5',
+        description='Side length in meters for holonomic square mode'
+    )
+    side_length = LaunchConfiguration('side_length')
+
+    circle_radius_arg = DeclareLaunchArgument(
+        'circle_radius',
+        default_value='3.5',
+        description='Radius in meters for holonomic circle mode'
+    )
+    circle_radius = LaunchConfiguration('circle_radius')
 
     max_vel_arg = DeclareLaunchArgument(
         'max_velocity',
@@ -48,12 +62,75 @@ def generate_launch_description():
     )
     max_lat_accel = LaunchConfiguration('max_lateral_accel')
 
+    max_ang_vel_arg = DeclareLaunchArgument(
+        'max_angular_vel',
+        default_value='1.2',
+        description='Maximum angular velocity (rad/s)'
+    )
+    max_ang_vel = LaunchConfiguration('max_angular_vel')
+
+    max_ang_accel_arg = DeclareLaunchArgument(
+        'max_angular_accel',
+        default_value='1.5',
+        description='Maximum angular acceleration (rad/s^2)'
+    )
+    max_ang_accel = LaunchConfiguration('max_angular_accel')
+
+    mpc_max_linear_vel_arg = DeclareLaunchArgument(
+        'mpc_max_linear_vel',
+        default_value='1.0',
+        description='MPC max linear velocity constraint (m/s)'
+    )
+    mpc_max_linear_vel = LaunchConfiguration('mpc_max_linear_vel')
+
+    mpc_max_lateral_vel_arg = DeclareLaunchArgument(
+        'mpc_max_lateral_vel',
+        default_value='0.8',
+        description='MPC max lateral velocity constraint (m/s)'
+    )
+    mpc_max_lateral_vel = LaunchConfiguration('mpc_max_lateral_vel')
+
+    mpc_max_linear_accel_arg = DeclareLaunchArgument(
+        'mpc_max_linear_accel',
+        default_value='0.8',
+        description='MPC max linear acceleration constraint (m/s^2)'
+    )
+    mpc_max_linear_accel = LaunchConfiguration('mpc_max_linear_accel')
+
+    mpc_max_wheel_speed_arg = DeclareLaunchArgument(
+        'mpc_max_wheel_speed',
+        default_value='25.0',
+        description='MPC max individual wheel speed constraint (rad/s)'
+    )
+    mpc_max_wheel_speed = LaunchConfiguration('mpc_max_wheel_speed')
+
     dwell_time_arg = DeclareLaunchArgument(
         'dwell_time',
         default_value='2.0',
         description='Dwell time at each warehouse station (seconds)'
     )
     dwell_time = LaunchConfiguration('dwell_time')
+
+    eval_arg = DeclareLaunchArgument(
+        'eval',
+        default_value='false',
+        description='Whether to run automated ATE/RMSE quantitative trajectory evaluator'
+    )
+    use_eval = LaunchConfiguration('eval')
+
+    scenario_name_arg = DeclareLaunchArgument(
+        'scenario_name',
+        default_value='nominal',
+        description='Scenario name tag for the evaluation report (e.g. nominal, slip_low_friction, vision_degraded)'
+    )
+    scenario_name = LaunchConfiguration('scenario_name')
+
+    friction_arg = DeclareLaunchArgument(
+        'friction',
+        default_value='auto',
+        description='Surface friction condition tag: auto, nominal, or slip (mu=0.035)'
+    )
+    surface_friction = LaunchConfiguration('friction')
 
     # Condition checks
     use_mpc = PythonExpression(["'", controller_type, "' == 'mpc'"])
@@ -71,24 +148,24 @@ def generate_launch_description():
         parameters=[{
             'horizon': 10,
             'dt': 0.05,
-            'max_linear_vel': 1.00,
-            'max_lateral_vel': 0.80,
-            'max_angular_vel': 1.20,
-            'max_linear_accel': 0.80,
-            'max_angular_accel': 1.50,
-            'max_wheel_speed': 20.0,
+            'max_linear_vel': mpc_max_linear_vel,
+            'max_lateral_vel': mpc_max_lateral_vel,
+            'max_angular_vel': max_ang_vel,
+            'max_linear_accel': mpc_max_linear_accel,
+            'max_angular_accel': max_ang_accel,
+            'max_wheel_speed': mpc_max_wheel_speed,
             'wheel_radius': 0.10,
             'wheel_separation_x': 0.272,
             'wheel_separation_y': 0.225,
-            'q_x': 20.0,
-            'q_y': 20.0,
-            'q_yaw': 15.0,
+            'q_x': 18.0,
+            'q_y': 18.0,
+            'q_yaw': 12.0,
             'r_vx': 0.8,
             'r_vy': 1.0,
             'r_wz': 0.5,
-            's_vx': 3.5,
-            's_vy': 4.0,
-            's_wz': 2.0,
+            's_vx': 5.0,
+            's_vy': 5.5,
+            's_wz': 3.0,
             'q_terminal_mult': 2.0,
             'use_sim_time': True
         }]
@@ -106,10 +183,12 @@ def generate_launch_description():
             'max_velocity': max_vel,
             'max_acceleration': max_accel,
             'max_lateral_accel': max_lat_accel,
-            'max_angular_vel': 1.2,
-            'max_angular_accel': 1.5,
+            'max_angular_vel': max_ang_vel,
+            'max_angular_accel': max_ang_accel,
             'dwell_time': dwell_time,
             'fillet_radius': 2.2,
+            'side_length': side_length,
+            'circle_radius': circle_radius,
             'dt': 0.05,
             'auto_start': True,
             'use_sim_time': True
@@ -117,50 +196,41 @@ def generate_launch_description():
     )
 
     # -------------------------------------------------------------
-    # 2. Legacy Pose Controller & Waypoint Manager Stack
+    # 2. Quantitative Trajectory Evaluator Node (ATE / RMSE)
     # -------------------------------------------------------------
-    pose_controller_node = Node(
+    evaluator_node = Node(
         package='my_robot_custom_controller',
-        executable='pose_controller',
-        name='pose_controller',
+        executable='evaluate_trajectory_metrics.py',
+        name='trajectory_evaluator',
         output='screen',
-        condition=IfCondition(use_pose),
+        condition=IfCondition(use_eval),
         parameters=[{
-            'kp_x': 1.5,
-            'kp_y': 1.5,
-            'kp_yaw': 2.0,
-            'dist_tolerance': 0.35,
-            'yaw_tolerance': 0.10,
-            'max_linear_vel': 1.20,
-            'max_angular_vel': 1.50,
-            'max_linear_accel': 1.0,
-            'max_angular_accel': 1.8,
-            'max_wheel_speed': 20.0,
-            'control_yaw': True,
-            'face_direction_of_travel': True,
+            'scenario_name': scenario_name,
+            'surface_friction': surface_friction,
             'use_sim_time': True
         }]
-    )
-
-    trajectory_manager_node = Node(
-        package='my_robot_custom_controller',
-        executable='trajectory_manager.py',
-        name='trajectory_manager',
-        output='screen',
-        condition=IfCondition(use_pose),
-        parameters=[{'use_sim_time': True}]
     )
 
     return LaunchDescription([
         controller_type_arg,
         trajectory_mode_arg,
         heading_mode_arg,
+        side_length_arg,
+        circle_radius_arg,
         max_vel_arg,
         max_accel_arg,
         max_lat_accel_arg,
+        max_ang_vel_arg,
+        max_ang_accel_arg,
+        mpc_max_linear_vel_arg,
+        mpc_max_lateral_vel_arg,
+        mpc_max_linear_accel_arg,
+        mpc_max_wheel_speed_arg,
         dwell_time_arg,
+        eval_arg,
+        scenario_name_arg,
+        friction_arg,
         mpc_controller_node,
         trajectory_generator_node,
-        pose_controller_node,
-        trajectory_manager_node
+        evaluator_node
     ])

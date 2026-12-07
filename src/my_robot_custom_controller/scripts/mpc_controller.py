@@ -3,10 +3,10 @@
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy
-from rclpy.executors import MultiThreadedExecutor
-from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.executors import ExternalShutdownException
 from geometry_msgs.msg import Twist, PoseStamped, Point, Quaternion
 from nav_msgs.msg import Odometry, Path, Trajectory, TrajectoryPoint
+from std_msgs.msg import Bool
 
 import numpy as np
 import scipy.sparse as sp
@@ -75,15 +75,15 @@ class MecanumMPCController(Node):
         self.declare_parameter('wheel_separation_y', 0.225)    # m (half trackwidth)
 
         # Objective Weights
-        self.declare_parameter('q_x', 20.0)                    # Tracking error X
-        self.declare_parameter('q_y', 20.0)                    # Tracking error Y
-        self.declare_parameter('q_yaw', 15.0)                  # Heading error
+        self.declare_parameter('q_x', 18.0)                    # Tracking error X
+        self.declare_parameter('q_y', 18.0)                    # Tracking error Y
+        self.declare_parameter('q_yaw', 12.0)                  # Heading error
         self.declare_parameter('r_vx', 0.8)                    # Control effort Vx
         self.declare_parameter('r_vy', 1.0)                    # Control effort Vy
         self.declare_parameter('r_wz', 0.5)                    # Control effort Wz
-        self.declare_parameter('s_vx', 3.5)                    # Slew rate penalty Vx
-        self.declare_parameter('s_vy', 4.0)                    # Slew rate penalty Vy
-        self.declare_parameter('s_wz', 2.0)                    # Slew rate penalty Wz
+        self.declare_parameter('s_vx', 5.0)                    # Slew rate penalty Vx (anti-slip rate smoothing)
+        self.declare_parameter('s_vy', 5.5)                    # Slew rate penalty Vy
+        self.declare_parameter('s_wz', 3.0)                    # Slew rate penalty Wz
         self.declare_parameter('q_terminal_mult', 2.0)         # Terminal weight multiplier
 
         # Get Parameters
@@ -153,6 +153,7 @@ class MecanumMPCController(Node):
         self.ref_traj_points = None
         self.current_idx = 0
         self.mission_completed = False
+        self.end_reach_count = 0
 
         # Current Robot State
         self.current_pose = None      # (x, y, yaw)
@@ -165,6 +166,7 @@ class MecanumMPCController(Node):
         self.pred_path_pub = self.create_publisher(Path, '/mpc_predicted_path', 10)
         self.ref_horizon_pub = self.create_publisher(Path, '/mpc_reference_horizon', 10)
         self.error_pub = self.create_publisher(Point, '/mpc/tracking_error', 10)
+        self.mission_completed_pub = self.create_publisher(Bool, '/mission_completed', 10)
 
         # Subscriptions & Callback Group for concurrent odom updates
         traj_qos = QoSProfile(
@@ -172,12 +174,11 @@ class MecanumMPCController(Node):
             durability=DurabilityPolicy.TRANSIENT_LOCAL,
             reliability=ReliabilityPolicy.RELIABLE
         )
-        self.cb_group = ReentrantCallbackGroup()
         self.traj_sub = self.create_subscription(Trajectory, '/reference_trajectory', self.trajectory_callback, traj_qos)
-        self.odom_sub = self.create_subscription(Odometry, '/odom', self.odom_callback, 10, callback_group=self.cb_group)
+        self.odom_sub = self.create_subscription(Odometry, '/odom', self.odom_callback, 10)
 
         # Control Loop Timer (20 Hz)
-        self.timer = self.create_timer(self.dt, self.control_loop, callback_group=self.cb_group)
+        self.timer = self.create_timer(self.dt, self.control_loop)
 
         self.get_logger().info(
             f'Mecanum MPC Controller Started: N={self.N}, dt={self.dt}s (lookahead: {self.N * self.dt:.2f}s), '
@@ -207,6 +208,7 @@ class MecanumMPCController(Node):
         self.ref_traj_points = pts
         self.current_idx = 0
         self.mission_completed = False
+        self.end_reach_count = 0
         self.get_logger().info(f'📥 Loaded Reference Trajectory: {len(pts)} points ({pts[-1]["t"]:.1f}s total). Ready to track.')
 
     def odom_callback(self, msg: Odometry):
@@ -231,9 +233,10 @@ class MecanumMPCController(Node):
         M = len(self.ref_traj_points)
         curr_x, curr_y = self.current_pose[0], self.current_pose[1]
 
-        # Strictly forward search window: up to 40 points (2.0s lookahead)
+        # Strictly forward search window: up to 15 points (0.75s lookahead)
+        # Prevents shortcutting 90-degree corners or chord short-circuiting
         start_idx = self.current_idx
-        end_idx = min(M, self.current_idx + 40)
+        end_idx = min(M, self.current_idx + 15)
 
         best_idx = self.current_idx
         min_dist_sq = float('inf')
@@ -244,6 +247,20 @@ class MecanumMPCController(Node):
             if d_sq < min_dist_sq:
                 min_dist_sq = d_sq
                 best_idx = i
+
+        # Limit index advancement to at most 3 points per control cycle (1.8 m/s equivalent)
+        # so the robot never skips corner geometry even if lagging
+        best_idx = min(best_idx, self.current_idx + 3)
+
+        # If the robot is already at or near best_idx:
+        # 1. During startup launch (first 10 points / 0.5s), advance 1 point per tick with time to avoid static deadband lag
+        # 2. At dwell/corner pause points (vx < 0.05), advance 1 point per cycle so dwell timer expires
+        pt_best = self.ref_traj_points[best_idx]
+        dist_to_best = math.hypot(pt_best['x'] - curr_x, pt_best['y'] - curr_y)
+        is_startup = (best_idx < 10 and dist_to_best < 0.50)
+        is_dwell = (dist_to_best < 0.35 and abs(pt_best['vx']) < 0.05 and abs(pt_best['vy']) < 0.05)
+        if is_startup or is_dwell:
+            best_idx = min(M - 1, best_idx + 1)
 
         self.current_idx = max(self.current_idx, best_idx)
         return self.current_idx
@@ -266,9 +283,23 @@ class MecanumMPCController(Node):
         # Check for mission arrival at final point
         final_pt = self.ref_traj_points[-1]
         dist_to_final = math.hypot(final_pt['x'] - self.current_pose[0], final_pt['y'] - self.current_pose[1])
-        if nearest_idx >= M - 10 and dist_to_final < 0.35:
-            self.get_logger().info(f'🏆 MISSION ACCOMPLISHED! Final distance: {dist_to_final:.3f}m. Holding home position.')
+        curr_speed = float(np.hypot(self.current_vel[0], self.current_vel[1])) if self.current_vel is not None else 0.0
+
+        if nearest_idx >= M - 8:
+            self.end_reach_count += 1
+        else:
+            self.end_reach_count = 0
+
+        is_close_enough = (dist_to_final < 0.45)
+        is_stopped_at_end = (nearest_idx >= M - 3 and curr_speed < 0.15)
+        is_time_at_end = (self.end_reach_count >= 30)  # 1.5s lingered near end
+
+        if nearest_idx >= M - 10 and (is_close_enough or is_stopped_at_end or is_time_at_end):
+            self.get_logger().info(f'🏆 MISSION ACCOMPLISHED! Final distance: {dist_to_final:.3f}m. Holding position.')
             self.mission_completed = True
+            comp_msg = Bool()
+            comp_msg.data = True
+            self.mission_completed_pub.publish(comp_msg)
             stop_cmd = Twist()
             self.cmd_vel_pub.publish(stop_cmd)
             return
@@ -480,7 +511,10 @@ class MecanumMPCController(Node):
             return u_ref_seq[0], None, False
 
     def publish_rviz_paths(self, pred_states, x_ref_seq):
-        """Publish predicted path and reference horizon for live RViz visualization."""
+        """Publish predicted path and reference horizon for live RViz visualization (skipped if no subscribers)."""
+        if self.ref_horizon_pub.get_subscription_count() == 0 and self.pred_path_pub.get_subscription_count() == 0:
+            return
+
         now = self.get_clock().now().to_msg()
 
         # Reference horizon path
@@ -516,14 +550,15 @@ class MecanumMPCController(Node):
 def main(args=None):
     rclpy.init(args=args)
     node = MecanumMPCController()
-    executor = MultiThreadedExecutor(num_threads=2)
-    executor.add_node(node)
     try:
-        executor.spin()
-    except KeyboardInterrupt:
+        rclpy.spin(node)
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
-        executor.shutdown()
+        try:
+            node.cmd_vel_pub.publish(Twist())
+        except Exception:
+            pass
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
