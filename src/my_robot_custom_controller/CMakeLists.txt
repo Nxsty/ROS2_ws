@@ -22,6 +22,7 @@ install(PROGRAMS
   scripts/mecanum_drive_controller.py
   scripts/vio_odometry.py
   scripts/tuning_gui.py
+  scripts/viz_relay.py
   scripts/mpc_controller.py
   scripts/trajectory_generator.py
   scripts/evaluate_trajectory_metrics.py

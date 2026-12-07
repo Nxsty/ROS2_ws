@@ -6,6 +6,7 @@ import glob
 import math
 import os
 import signal
+import shlex
 import subprocess
 import sys
 import time
@@ -134,12 +135,14 @@ class Knob(tk.Frame):
 
 class TuningGui(Node):
     def __init__(self):
-        super().__init__('tuning_gui', parameter_overrides=[Parameter('use_sim_time', value=True)])
+        super().__init__('tuning_gui', parameter_overrides=[Parameter('use_sim_time', value=True)],
+                         cli_args=['--ros-args', '-r', '/clock:=/viz/clock'] if REMOTE else None)
         self.clients_ = {EKF: AsyncParameterClient(self, EKF), DRIVE: AsyncParameterClient(self, DRIVE)}
         self.state = None
         self.cmd_seen = False
-        self.create_subscription(Float64MultiArray, '/ekf/state', self._state_cb, 10)
-        self.create_subscription(Twist, '/cmd_vel', self._cmd_cb, 10)
+        viz = '/viz' if REMOTE else ''
+        self.create_subscription(Float64MultiArray, viz + '/ekf/state', self._state_cb, 10)
+        self.create_subscription(Twist, viz + '/cmd_vel', self._cmd_cb, 10)
         self.start_pub = None
         self.reset_start()
 
@@ -190,6 +193,18 @@ SURFACES = [('1.2', 'Nominal (μ = 1.2)'), ('0.18', 'Aceite (μ = 0.18)'), ('cus
 WS = os.environ.get('ROS2_WS', os.path.expanduser('~/ros2_ws'))
 
 
+def _arg(name, default=None):
+    return sys.argv[sys.argv.index(name) + 1] if name in sys.argv and sys.argv.index(name) + 1 < len(sys.argv) else default
+
+
+REMOTE = _arg('--remoto')
+PLOT_SCALE = float(_arg('--escala-grafica', '1.0'))
+VIZ_REMAPS = [x for t in ('/clock', '/odom', '/odom/raw_vio', '/model/my_robot/odometry', '/robot_measured_vel',
+                              '/reference_path', '/mission_completed') for x in ('-r', f'{t}:=/viz{t}')] if REMOTE else []
+REMOTE_ENV = ('source /opt/ros/jazzy/setup.bash; source ~/ros2_ws/install/setup.bash; '
+              'export PATH="$HOME/.local/bin:$PATH"; ')
+
+
 Q_SETUP = [('q_v_lin', 'Q lineal (tracción)', 0.035, False), ('q_v_ang', 'Q angular (tracción)', 0.02, False),
            ('q_v_lin_slip', 'Q lineal (desliz.)', 2.5, True), ('q_v_ang_slip', 'Q angular (desliz.)', 1.8, True)]
 ERR_SETUP = [('gyro_noise', 'Ruido giróscopo', 0.0014, 'rad/s'), ('gyro_bias', 'Sesgo giróscopo', 4.4e-5, 'rad/s'),
@@ -206,6 +221,8 @@ class App:
         self.plot_proc = None
         self.tune = None
         self.cfg = {}
+        self.batch = []
+        self.batch_done = []
         self.root = tk.Tk()
         self.root.title('Menú del experimento' if launcher else 'Ajuste en vivo del EKF')
         self.ppid = os.getppid()
@@ -292,7 +309,10 @@ class App:
         self.launch_btn = tk.Button(bf, text='🚀  Lanzar simulación', bg='#2a6fdb', fg='white', font=('Sans', 10, 'bold'),
                                     relief='flat', padx=12, command=self._launch)
         self.launch_btn.pack(side='left')
-        self.stop_btn = tk.Button(bf, text='■  Detener corrida', bg='#9e9e9e', fg='white', font=('Sans', 10, 'bold'),
+        self.batch_btn = tk.Button(bf, text='⏭  Correr todas las trayectorias', bg='#7b3fb5', fg='white', font=('Sans', 10, 'bold'),
+                                   relief='flat', padx=12, command=self._run_all)
+        self.batch_btn.pack(side='left', padx=(10, 0))
+        self.stop_btn = tk.Button(bf, text='■  Detener', bg='#9e9e9e', fg='white', font=('Sans', 10, 'bold'),
                                   relief='flat', padx=12, command=self._stop, state='disabled', disabledforeground='#eeeeee')
         self.stop_btn.pack(side='left', padx=10)
         self._refresh_setup()
@@ -301,7 +321,7 @@ class App:
         return self.setup_sw[key][0].get()
 
     def _refresh_setup(self):
-        idle = self.proc is None
+        idle = self.proc is None and not self.batch
         vio = not self.sens.get().startswith('Sin VIO')
         for w in (self.w_traj, self.w_speed, self.w_sens):
             w.configure(state='readonly' if idle else 'disabled')
@@ -321,12 +341,21 @@ class App:
             k.enabled = idle and self._sw('real')
             k.draw()
         self.launch_btn.configure(state='normal' if idle else 'disabled', bg='#2a6fdb' if idle else '#9e9e9e')
+        self.batch_btn.configure(state='normal' if idle else 'disabled', bg='#7b3fb5' if idle else '#9e9e9e')
         self.stop_btn.configure(state='disabled' if idle else 'normal', bg='#9e9e9e' if idle else '#c0392b')
 
     def _setup_state(self, enabled):
         self._refresh_setup()
 
-    def _launch(self):
+    def _run_all(self):
+        self.in_batch = True
+        self.batch_cancelled = False
+        self.batch = [t[1] for t in TRAJS]
+        self.batch_done = []
+        self._launch(self.batch.pop(0))
+
+    def _launch(self, traj=None):
+        traj = traj or self.traj.get()
         code = lambda lst, lab: next(c for c, l in lst if l == lab)
         val = lambda n: self.setup_knobs[n][1] * self.setup_knobs[n][0].factor()
         g = lambda v: f'{v:.6g}'
@@ -336,7 +365,7 @@ class App:
         mu = f'{self.mu.factor():.2f}' if self.surf.get() == 'custom' else self.surf.get()
         ql, qa = val('q_v_lin'), val('q_v_ang')
         qls, qas = (val('q_v_lin_slip'), val('q_v_ang_slip')) if adaptive else (ql, qa)
-        args = ['-s', code(SPEEDS, self.speed.get()), '-m', code(TRAJS, self.traj.get()), '-e', sens, '-f', mu, '--wait-menu',
+        args = ['-s', code(SPEEDS, self.speed.get()), '-m', code(TRAJS, traj), '-e', sens, '-f', mu, '--wait-menu',
                 '--q-lin', g(ql), '--q-ang', g(qa), '--q-lin-slip', g(qls), '--q-ang-slip', g(qas)]
         if not self._sw('enable_zupt'):
             args += ['--no-zupt']
@@ -351,29 +380,77 @@ class App:
                      '--roller-ripple', g(val('ripple'))]
         self.cfg = {'adaptive_q': adaptive, 'slip_detection': vio and self._sw('slip_detection'),
                     'vio_rest_gate': self._sw('vio_rest_gate'),
-                    'resumen': f"{self.traj.get()}, {self.speed.get().lower()}, μ = {mu}, {self.sens.get().split(' (')[0].lower()}, "
+                    'resumen': f"{traj}, {self.speed.get().lower()}, μ = {mu}, {self.sens.get().split(' (')[0].lower()}, "
                                f"Q adaptativa {'sí' if adaptive else 'no'}, {'realista' if self._sw('real') else 'ideal'}"}
-        cmd = ['bash', os.path.join(WS, 'run_experiment.sh')] + args
-        print('Lanzando: run_experiment.sh ' + ' '.join(args), flush=True)
         self.launch_time = time.time()
-        self.proc = subprocess.Popen(cmd, cwd=WS, start_new_session=True)
+        if REMOTE:
+            args += ['--headless', '--viz-relay']
+            own_ip = subprocess.run(['tailscale', 'ip', '-4'], capture_output=True, text=True).stdout.split()
+            remote_cmd = (REMOTE_ENV + (f'export ROS_STATIC_PEERS={own_ip[0]}; ' if own_ip else '') +
+                          'pkill -TERM -f "[r]un_experiment.sh"; '
+                          'for i in $(seq 1 30); do pgrep -f "[r]un_experiment.sh" > /dev/null || break; sleep 1; done; '
+                          'pkill -9 -f "[r]un_experiment.sh"; killros > /dev/null 2>&1; sleep 2; cd ~/ros2_ws && '
+                          f'R=run_experiment; ( nohup env --default-signal=INT ./$R.sh {shlex.join(args)} > ~/corrida_menu.log 2>&1 & echo $! > ~/corrida_menu.pid ); '
+                          'sleep 1; tail --pid=$(cat ~/corrida_menu.pid) -n +1 -f ~/corrida_menu.log')
+            print(f'Lanzando en {REMOTE}: run_experiment.sh ' + ' '.join(args), flush=True)
+            self.proc = subprocess.Popen(['ssh', REMOTE, remote_cmd], start_new_session=True)
+        else:
+            print('Lanzando: run_experiment.sh ' + ' '.join(args), flush=True)
+            self.proc = subprocess.Popen(['bash', os.path.join(WS, 'run_experiment.sh')] + args, cwd=WS, start_new_session=True)
+        self.current_traj = traj
         self._refresh_setup()
-        self.status.set('Levantando Gazebo y los nodos... (puede tardar ~30 s)')
+        if self.plot_on.get():
+            self._plot(True)
+        self.status.set(self._batch_tag() + 'Levantando Gazebo y los nodos' + (f' en {REMOTE}' if REMOTE else '') + '... (puede tardar ~30 s)')
         self.root.after(3000, self._connect)
 
+    def _batch_tag(self):
+        if not self.batch and not self.batch_done and not getattr(self, 'in_batch', False):
+            return ''
+        n = len(self.batch_done) + 1
+        return f'Lote {n}/{n + len(self.batch)} ({self.current_traj}): '
+
     def _stop(self):
+        if self.batch:
+            self.batch = []
+            self.batch_cancelled = True
         if self.proc and self.proc.poll() is None:
-            try:
-                os.killpg(self.proc.pid, signal.SIGINT)
-            except ProcessLookupError:
-                pass
+            if REMOTE:
+                threading.Thread(target=subprocess.run, args=(['ssh', REMOTE, 'pkill -TERM -f "[r]un_experiment.sh"'],),
+                                 daemon=True).start()
+            else:
+                try:
+                    os.killpg(self.proc.pid, signal.SIGINT)
+                except ProcessLookupError:
+                    pass
             self.status.set('Deteniendo la corrida...')
+
+    def _fetch_results(self):
+        since = int(getattr(self, 'launch_time', time.time())) - 120
+        find = (f"find ~/ros2_ws/evaluation_results -maxdepth 1 -name '*_data.npz' -newermt @{since} "
+                "-printf '%T@ %p\\n' | sort -n | tail -1 | cut -d' ' -f2")
+        out = subprocess.run(['ssh', REMOTE, find], capture_output=True, text=True, timeout=30).stdout.strip()
+        if not out:
+            return None
+        prefix = out[:-len('_data.npz')]
+        dst = os.path.join(WS, 'evaluation_results')
+        os.makedirs(dst, exist_ok=True)
+        subprocess.run(['scp', '-q', f'{REMOTE}:{prefix}_*', dst], timeout=120)
+        return os.path.basename(prefix)
 
     def _run_finished(self):
         code = self.proc.returncode
         self.proc = None
+        fetched = None
+        if REMOTE:
+            self.status.set('Corrida terminada. Copiando resultados desde la PC...')
+            self.root.update()
+            try:
+                fetched = self._fetch_results()
+            except Exception as e:
+                print(f'No se pudieron copiar los resultados: {e}', flush=True)
         self._log_close(rename_after=getattr(self, 'launch_time', None))
-        self._plot(False)
+        self._plot(False, remember=False)
         if self.tune is not None:
             self.tune.destroy()
             self.tune = None
@@ -383,9 +460,25 @@ class App:
         self.node.reset_start()
         self._started = False
         self.start_btn.configure(text='▶  Iniciar trayectoria (MPC)', state='disabled', bg='#9e9e9e')
-        self._setup_state(True)
         self.live.set('')
-        self.status.set(f'Corrida terminada (código {code}). Resultados y registro de cambios en evaluation_results/. Configura y lanza otra.')
+        where = os.path.join(WS, 'evaluation_results')
+        if getattr(self, 'in_batch', False):
+            self.batch_done.append(f"{self.current_traj}: {fetched or 'sin resultados'}")
+            if self.batch:
+                self.status.set(f'{len(self.batch_done)} de {len(self.batch_done) + len(self.batch)} corridas terminadas. Lanzando la siguiente...')
+                self.root.after(3000, lambda: self._launch(self.batch.pop(0)))
+                return
+            self.in_batch = False
+            print('--- lote terminado ---\n' + '\n'.join(self.batch_done), flush=True)
+            cancelled = ' (detenido)' if getattr(self, 'batch_cancelled', False) else ''
+            self.batch_cancelled = False
+            self._setup_state(True)
+            self.status.set(f'Lote terminado{cancelled}: {len(self.batch_done)} corridas. Resultados en {where}.')
+            self.batch_done = []
+            return
+        self._setup_state(True)
+        extra = f' Resultados copiados: {fetched}.' if fetched else ''
+        self.status.set(f'Corrida terminada (código {code}).{extra} Carpeta: {where}. Configura y lanza otra.')
 
     # ---------------------------------------------------------------- conexión
     def _connect(self):
@@ -404,8 +497,17 @@ class App:
     def _load(self):
         names_ekf = [k[0] for k in FILTER_KNOBS] + [s[0] for s in SWITCHES] + [f[0] for f in FAULTS] + \
                     ['gyro_noise_std', 'gyro_bias', 'vio_scale', 'image_noise_std', 'image_drop_prob', 'camera_off']
-        self.ekf0 = self.node.get(EKF, names_ekf, timeout=150.0 if self.launcher else 60.0)
-        self.drive0 = self.node.get(DRIVE, ['wheel_scale_x', 'wheel_scale_y', 'roller_ripple'], timeout=10.0)
+        deadline = time.monotonic() + (150.0 if self.launcher else 60.0)
+        self.ekf0 = None
+        while self.ekf0 is None and time.monotonic() < deadline:
+            if self.launcher and self.proc is None:
+                break
+            self.ekf0 = self.node.get(EKF, names_ekf, timeout=5.0)
+        self.drive0 = None
+        for _ in range(3):
+            self.drive0 = self.node.get(DRIVE, ['wheel_scale_x', 'wheel_scale_y', 'roller_ripple'], timeout=5.0)
+            if self.drive0 is not None:
+                break
         self._loaded = True
 
     def _send(self, node, name, value, kind='sintonía'):
@@ -454,6 +556,10 @@ class App:
             for name in ('adaptive_q', 'slip_detection', 'vio_rest_gate'):
                 self._send(EKF, name, bool(self.cfg[name]), 'configuración')
                 self.ekf0[name] = bool(self.cfg[name])
+            if getattr(self, 'in_batch', False):
+                self.status.set(self._batch_tag() + f"{self.cfg['resumen']}. Iniciando la trayectoria...")
+                self.root.after(1500, self._start)
+                return
             self.status.set(f"Listo: {self.cfg['resumen']}. Presiona ▶ para iniciar la trayectoria.")
         else:
             self.status.set('Conectado. Sliders: doble clic = valor calibrado (marca central). Presiona ▶ para iniciar la trayectoria.')
@@ -599,7 +705,7 @@ class App:
                                    font=('Sans', 10, 'bold'), relief='flat', padx=12, command=self._start, state='disabled',
                                    disabledforeground='white')
         self.start_btn.pack(side='left', padx=(0, 10))
-        self.plot_on = tk.BooleanVar(value=False)
+        self.plot_on = tk.BooleanVar(value=self.launcher)
         self._switch(bar, 'Gráfica en tiempo real', self.plot_on, lambda: self._plot(self.plot_on.get()), width=22).pack(side='left', padx=(0, 10))
         self.tune_btns = [ttk.Button(bar, text='Todo al valor calibrado', command=self._reset, state='disabled'),
                           ttk.Button(bar, text='Imprimir valores actuales', command=self._print, state='disabled')]
@@ -608,10 +714,11 @@ class App:
         self.live = tk.StringVar(value='')
         ttk.Label(bar, textvariable=self.live, font=('Sans', 9, 'bold')).pack(side='right')
 
-    def _plot(self, on):
+    def _plot(self, on, remember=True):
         if on and (self.plot_proc is None or self.plot_proc.poll() is not None):
-            self.plot_proc = subprocess.Popen(['ros2', 'run', 'my_robot_custom_controller', 'live_trajectory_plotter.py', '--ros-args',
-                                               '-p', 'update_hz:=10.0', '-p', 'view_span:=24.0', '-p', 'use_sim_time:=true'],
+            plotter = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'live_trajectory_plotter.py')
+            self.plot_proc = subprocess.Popen(['python3', plotter, '--ros-args', '-p', 'update_hz:=10.0', '-p', 'view_span:=24.0',
+                                               '-p', 'use_sim_time:=true', '-p', f'scale:={PLOT_SCALE}'] + VIZ_REMAPS,
                                               start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         elif not on and self.plot_proc is not None:
             if self.plot_proc.poll() is None:
@@ -624,7 +731,7 @@ class App:
                     except ProcessLookupError:
                         pass
             self.plot_proc = None
-        if hasattr(self, 'plot_on') and self.plot_on.get() != on:
+        if remember and hasattr(self, 'plot_on') and self.plot_on.get() != on:
             self.plot_on.set(on)
             self._plot_paint()
 
