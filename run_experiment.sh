@@ -5,7 +5,7 @@
 # ==============================================================================
 set -e
 
-WORKSPACE_DIR="/home/mfederi/ros2_ws"
+WORKSPACE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RESULTS_DIR="$WORKSPACE_DIR/evaluation_results"
 RUN_MARK=$(mktemp)
 mkdir -p "$RESULTS_DIR"
@@ -60,7 +60,11 @@ show_help() {
     echo "                             (espera a que presiones ENTER para salir)"
     echo "  -i, --manual-start         Espera a que presiones ENTER para iniciar la trayectoria"
     echo "                             (permite inspeccionar el robot y ventanas antes de arrancar)"
-    echo "  -h, --help                 Muestra esta ayuda"
+    echo "  --gz-relay <ip>            Permite conectar una ventana de Gazebo remota (IP de Tailscale de la otra máquina)
+  --viz-relay                Reenvía en /viz/... los tópicos que se observan desde otra máquina
+  --headless                 Gazebo sin ventana (para correr por SSH sin sesión iniciada)
+  --realista                 Activa el modelo de error de sensores calibrado y la compensación de la VIO
+  -h, --help                 Muestra esta ayuda"
     echo ""
     echo "=================================================================="
     echo "EJEMPLOS DE USO:"
@@ -312,6 +316,26 @@ while [[ $# -gt 0 ]]; do
         --vio-scale)
             VIO_SCALE="$2"
             shift 2
+            ;;
+        --gz-relay)
+            export GZ_RELAY="$2"
+            export GZ_IP="$(tailscale ip -4 2>/dev/null | head -1)"
+            export GZ_PARTITION="mecanum_remoto"
+            shift 2
+            ;;
+        --viz-relay)
+            VIZ_RELAY=true
+            shift
+            ;;
+        --headless|--sin-pantalla)
+            HEADLESS=True
+            shift
+            ;;
+        --realista)
+            USE_IMU_YAW=false; GYRO_NOISE=0.0014; GYRO_BIAS=0.000044
+            WHEEL_SCALE_X=1.02; WHEEL_SCALE_Y=1.05; ROLLER_RIPPLE=0.025; CAM_HEIGHT=0.353
+            WHEEL_VAR_V=0.0015; WHEEL_VAR_W=0.0006; VIO_DELAY_COMP=true; VIO_SCALE=0.9915
+            shift
             ;;
         --gui|--menu)
             TUNING_GUI=true
@@ -780,20 +804,25 @@ cleanup() {
     echo "🛑 Finalizando experimento y recopilando métricas..."
     echo "=================================================================="
     
+    if [ -n "$START_WAIT_PID" ]; then
+        kill "$START_WAIT_PID" 2>/dev/null || true
+    fi
+
     # 1. Detener MPC y misión
     pkill -INT -f "mpc_controller|trajectory_mission" 2>/dev/null || true
 
     # 2. Detener graficador en tiempo real
     if [ -n "$PLOTTER_PID" ]; then
-        kill -INT "$PLOTTER_PID" 2>/dev/null || true
+        kill -TERM "$PLOTTER_PID" 2>/dev/null || true
     fi
-    pkill -INT -f "live_trajectory_plotter.py" 2>/dev/null || true
+    pkill -TERM -f "live_trajectory_plotter.py" 2>/dev/null || true
+    pkill -TERM -f "viz_relay.py" 2>/dev/null || true
 
     # 3. Enviar SIGINT al evaluador para que calcule ATE/RMSE y guarde el reporte si sigue corriendo
     EVAL_ACTUAL_PID=$(pgrep -f "evaluate_trajectory_metrics.py" 2>/dev/null || true)
     if [ -n "$EVAL_ACTUAL_PID" ]; then
         echo "📊 Esperando a que el evaluador guarde reporte y gráficas en $RESULTS_DIR..."
-        kill -INT $EVAL_ACTUAL_PID 2>/dev/null || true
+        kill -TERM $EVAL_ACTUAL_PID 2>/dev/null || true
         # Esperar hasta 8s a que el evaluador termine de escribir los archivos
         for i in {1..16}; do
             if ! pgrep -f "evaluate_trajectory_metrics.py" > /dev/null 2>&1; then
@@ -848,6 +877,7 @@ ros2 launch my_robot_normal_bringup my_robot_gazebo.launch.py \
     vio_camera_height:=${CAM_HEIGHT:-0.35} \
     vio_delay_comp:=${VIO_DELAY_COMP:-false} \
     tuning_gui:=${TUNING_GUI:-false} \
+    headless:=${HEADLESS:-False} \
     vio_scale:=${VIO_SCALE:-1.0} \
     use_imu_yaw:=${USE_IMU_YAW:-true} \
     gyro_bias:=${GYRO_BIAS:-0.0} \
@@ -891,6 +921,10 @@ ros2 run my_robot_custom_controller evaluate_trajectory_metrics.py \
     -p use_sim_time:=true &
 EVAL_PID=$!
 
+if [ "${VIZ_RELAY:-false}" = true ]; then
+    ros2 run my_robot_custom_controller viz_relay.py --ros-args -p use_sim_time:=true &
+fi
+
 # 8b. Iniciar Graficador en Tiempo Real (si está habilitado con -p o --plot)
 if [ "$ENABLE_LIVE_PLOT" = true ]; then
     echo "📈 Iniciando graficador en tiempo real (/odom vs Ground Truth vs Ruedas)..."
@@ -924,7 +958,9 @@ if { [ "${TUNING_GUI:-false}" = true ] || [ "${WAIT_MENU:-false}" = true ]; } &&
     echo "⏸️  SIMULACIÓN LISTA: presiona [▶ Iniciar trayectoria (MPC)] en el menú de ajuste"
     echo "=================================================================="
     ros2 topic echo --once --qos-durability transient_local --qos-reliability reliable \
-        /tuning_gui/start std_msgs/msg/Empty > /dev/null 2>&1
+        /tuning_gui/start std_msgs/msg/Empty > /dev/null 2>&1 &
+    START_WAIT_PID=$!
+    wait $START_WAIT_PID
     echo "▶️  Inicio recibido desde el menú."
 fi
 

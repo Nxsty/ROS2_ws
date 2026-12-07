@@ -75,12 +75,14 @@ class LiveTrajectoryPlotterNode(Node):
         self.declare_parameter('png_output_path', os.path.expanduser('~/ros2_ws/evaluation_results/live_trajectory_realtime.png'))
         self.declare_parameter('scenario_name', 'Mecanum Odometry Real-Time Tracking')
         self.declare_parameter('view_span', 24.0)
+        self.declare_parameter('scale', 1.0)
 
         self.update_hz = float(self.get_parameter('update_hz').value)
         self.save_live_png = bool(self.get_parameter('save_live_png').value)
         self.png_output_path = os.path.expanduser(self.get_parameter('png_output_path').value)
         self.scenario_name = self.get_parameter('scenario_name').value
         self.view_span = float(self.get_parameter('view_span').value)
+        self.scale = float(self.get_parameter('scale').value)
 
         os.makedirs(os.path.dirname(self.png_output_path), exist_ok=True)
 
@@ -258,19 +260,20 @@ class TrajectoryPlotterUI:
 
         # Setup figure dedicated exclusively to 2D XY Trajectory (Large balanced high-visibility display)
         plt.style.use('seaborn-v0_8-whitegrid' if 'seaborn-v0_8-whitegrid' in plt.style.available else 'default')
-        self.fig = plt.figure(figsize=(17, 12), num="ROS 2: Estimación de Posición EKF vs Ground Truth & Ruedas")
+        k = self.node.scale
+        self.fig = plt.figure(figsize=(17 * k, 12 * k), num="ROS 2: Estimación de Posición EKF vs Ground Truth & Ruedas")
         self.fig.patch.set_facecolor('#F8F9FA')
 
         # Single main 2D XY axes taking the canvas with balanced margins
         self.ax_traj = self.fig.add_axes([0.14, 0.12, 0.82, 0.72])
         self.ax_traj.set_title("Plano 2D: Avance de Posición (X, Y) - Ground Truth vs. Estimación (/odom) vs. Ruedas", 
-                               fontsize=30, fontweight='bold', pad=20, color='#1A2530')
+                               fontsize=30 * k, fontweight='bold', pad=20 * k, color='#1A2530')
         self.ax_traj.set_xlabel("Posición X (m)   [Controles: '-' Alejar | '+' Acercar | 'r' Reset]", 
-                                fontsize=26, fontweight='bold', labelpad=14)
-        self.ax_traj.set_ylabel("Posición Y (m)", fontsize=26, fontweight='bold', labelpad=14)
-        self.ax_traj.tick_params(axis='both', which='major', labelsize=21, width=2.0, length=7)
+                                fontsize=26 * k, fontweight='bold', labelpad=14 * k)
+        self.ax_traj.set_ylabel("Posición Y (m)", fontsize=26 * k, fontweight='bold', labelpad=14 * k)
+        self.ax_traj.tick_params(axis='both', which='major', labelsize=21 * k, width=2.0 * k, length=7 * k)
         self.ax_traj.set_aspect('equal', adjustable='datalim')
-        self.ax_traj.grid(True, linestyle='--', alpha=0.5, linewidth=1.2)
+        self.ax_traj.grid(True, linestyle='--', alpha=0.5, linewidth=1.2 * k)
 
         # Interactive Zoom settings (zoomed-out default)
         self.zoom_scale = 1.0
@@ -282,22 +285,22 @@ class TrajectoryPlotterUI:
         self.title_text = self.fig.suptitle(
             "[MONITOREO EN TIEMPO REAL] Posicion Estimada EKF (/odom) vs. Ground Truth\n"
             "Inicializando topicos...",
-            fontsize=24, fontweight='bold', color='#142B49', y=0.965
+            fontsize=24 * k, fontweight='bold', color='#142B49', y=0.965
         )
 
         # Lines for fast redraw (proportional line thickness)
-        self.line_ref, = self.ax_traj.plot([], [], 'k--', linewidth=2.5, alpha=0.65, label='Trayectoria Referencia Planificada')
-        self.line_gt, = self.ax_traj.plot([], [], color='#2ECC71', linewidth=4.5, label='Ground Truth (/model/my_robot/odometry)')
-        self.line_ekf, = self.ax_traj.plot([], [], color='#2980B9', linewidth=3.8, label='Posición Estimada (/odom EKF)')
-        self.line_wheel, = self.ax_traj.plot([], [], color='#E67E22', linestyle=':', linewidth=3.2, label='Odometría Ruedas (Dead-Reckoning)')
-        self.line_vio, = self.ax_traj.plot([], [], color='#8E44AD', linestyle='-.', linewidth=2.8, label='Raw VIO (Cámara Cenital)')
+        self.line_ref, = self.ax_traj.plot([], [], 'k--', linewidth=2.5 * k, alpha=0.65, label='Trayectoria Referencia Planificada')
+        self.line_gt, = self.ax_traj.plot([], [], color='#2ECC71', linewidth=4.5 * k, label='Ground Truth (/model/my_robot/odometry)')
+        self.line_ekf, = self.ax_traj.plot([], [], color='#2980B9', linewidth=3.8 * k, label='Posición Estimada (/odom EKF)')
+        self.line_wheel, = self.ax_traj.plot([], [], color='#E67E22', linestyle=':', linewidth=3.2 * k, label='Odometría Ruedas (Dead-Reckoning)')
+        self.line_vio, = self.ax_traj.plot([], [], color='#8E44AD', linestyle='-.', linewidth=2.8 * k, label='Raw VIO (Cámara Cenital)')
 
         # Vehicle markers (current positions)
-        self.marker_gt, = self.ax_traj.plot([], [], 'o', color='#27AE60', markersize=15, markeredgecolor='black', markeredgewidth=1.8, label='_nolegend_')
-        self.marker_ekf, = self.ax_traj.plot([], [], 's', color='#1F618D', markersize=15, markeredgecolor='black', markeredgewidth=1.8, label='_nolegend_')
-        self.marker_wheel, = self.ax_traj.plot([], [], '^', color='#D35400', markersize=13, markeredgecolor='black', markeredgewidth=1.8, label='_nolegend_')
+        self.marker_gt, = self.ax_traj.plot([], [], 'o', color='#27AE60', markersize=15 * k, markeredgecolor='black', markeredgewidth=1.8 * k, label='_nolegend_')
+        self.marker_ekf, = self.ax_traj.plot([], [], 's', color='#1F618D', markersize=15 * k, markeredgecolor='black', markeredgewidth=1.8 * k, label='_nolegend_')
+        self.marker_wheel, = self.ax_traj.plot([], [], '^', color='#D35400', markersize=13 * k, markeredgecolor='black', markeredgewidth=1.8 * k, label='_nolegend_')
 
-        self.ax_traj.legend(loc='upper right', frameon=True, fontsize=19, framealpha=0.94)
+        self.ax_traj.legend(loc='upper right', frameon=True, fontsize=19 * k, framealpha=0.94)
 
         if self.is_interactive:
             self.fig.canvas.mpl_connect('key_press_event', self.on_key_press)
