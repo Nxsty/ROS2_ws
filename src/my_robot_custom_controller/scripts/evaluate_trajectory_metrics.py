@@ -206,6 +206,11 @@ class TrajectoryEvaluatorNode(Node):
             return None
 
         gt_arr = np.array(self.gt_data)
+        cmd_arr = np.array(self.cmd_data)
+        if len(cmd_arr):
+            moving = np.abs(cmd_arr[:, 1:]).sum(axis=1) > 1e-3
+            if moving.any():
+                gt_arr = gt_arr[gt_arr[:, 0] >= cmd_arr[np.argmax(moving), 0]]
         ekf_arr = np.array(self.ekf_data)
         vio_arr = np.array(self.raw_vio_data) if len(self.raw_vio_data) >= 10 else None
         whl_arr = np.array(self.wheel_data) if len(self.wheel_data) >= 10 else None
